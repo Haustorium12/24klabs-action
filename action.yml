@@ -1,0 +1,99 @@
+name: '24K Labs AI Code Review'
+description: 'Automated AI code review on pull requests. Powered by Claude.'
+author: '24K Labs'
+branding:
+  icon: 'shield'
+  color: 'yellow'
+
+inputs:
+  api-url:
+    description: '24K Labs API URL'
+    required: false
+    default: 'https://api.24klabs.ai'
+  service:
+    description: 'Service to run: code-review, security-audit, debug-assist'
+    required: false
+    default: 'code-review'
+  tier:
+    description: 'Analysis tier: quick, standard, pro'
+    required: false
+    default: 'quick'
+  github-token:
+    description: 'GitHub token for PR comments'
+    required: true
+    default: ${{ github.token }}
+  fail-on-critical:
+    description: 'Fail the check if critical issues are found'
+    required: false
+    default: 'false'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Get PR diff
+      id: diff
+      shell: bash
+      run: |
+        if [ -n "${{ github.event.pull_request.number }}" ]; then
+          gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} > /tmp/pr_diff.txt 2>/dev/null || echo "Could not get PR diff" > /tmp/pr_diff.txt
+        else
+          git diff HEAD~1 > /tmp/pr_diff.txt 2>/dev/null || echo "No diff available" > /tmp/pr_diff.txt
+        fi
+        # Truncate to 50KB to stay within API limits
+        head -c 50000 /tmp/pr_diff.txt > /tmp/pr_diff_truncated.txt
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+
+    - name: Run 24K Labs analysis
+      id: analyze
+      shell: bash
+      run: |
+        DIFF=$(cat /tmp/pr_diff_truncated.txt)
+
+        # Escape for JSON
+        DIFF_ESCAPED=$(echo "$DIFF" | python3 -c "import sys,json; print(json.dumps(sys.stdin.read()))")
+
+        RESPONSE=$(curl -s -X POST "${{ inputs.api-url }}/api/${{ inputs.service }}" \
+          -H "Content-Type: application/json" \
+          -H "X-Payment: github-action-free" \
+          -d "{\"code\": $DIFF_ESCAPED, \"tier\": \"${{ inputs.tier }}\", \"context\": \"This is a pull request diff. Review the CHANGES only, not the entire codebase.\"}")
+
+        # Extract result
+        RESULT=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('result', d.get('error', 'No response')))" 2>/dev/null || echo "API call failed")
+
+        # Save for next step
+        echo "$RESULT" > /tmp/review_result.txt
+
+        # Check for critical issues
+        if echo "$RESULT" | grep -qi "CRITICAL"; then
+          echo "has_critical=true" >> $GITHUB_OUTPUT
+        else
+          echo "has_critical=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Post review comment
+      if: github.event_name == 'pull_request'
+      shell: bash
+      run: |
+        REVIEW=$(cat /tmp/review_result.txt)
+
+        # Build comment body
+        BODY="## 24K Labs AI Code Review
+
+        $REVIEW
+
+        ---
+        *Powered by [24K Labs](https://24klabs.ai) | Service: \`${{ inputs.service }}\` | Tier: \`${{ inputs.tier }}\`*"
+
+        gh pr comment ${{ github.event.pull_request.number }} \
+          --repo ${{ github.repository }} \
+          --body "$BODY"
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+
+    - name: Fail on critical
+      if: inputs.fail-on-critical == 'true' && steps.analyze.outputs.has_critical == 'true'
+      shell: bash
+      run: |
+        echo "::error::24K Labs found CRITICAL security issues in this PR"
+        exit 1
